@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Cat Chase</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { overflow: hidden; background: #1a1a2e; }
+  canvas { display: block; cursor: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+const CATCH_RADIUS   = 22;
+const COLLECT_RADIUS = 28;
+const CHEESE_COUNT   = 15;
+const EDGE_MARGIN    = 70;
+const SPAWN_MARGIN   = 130;
+const INITIAL_SPEED  = 1.2;  // slower start
+const MAX_SPEED      = 5;    // slower max
+const SPEED_STEP     = 0.35;
+const WALL_COUNT     = 5;
+
+// ── State ────────────────────────────────────────────────────────────────────
+
+let rawCx = 0, rawCy = 0;   // actual OS cursor
+let cx = 0, cy = 0;         // clamped (outside walls) — used for game logic + drawing
+let phase = 'start';
+let cats  = [];
+let cheeses = [];
+let walls   = [];
+let startTime = 0, elapsed = 0, bestTime = 0;
+
+// ── Resize / input ────────────────────────────────────────────────────────────
+
+function resize() {
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+  if (phase === 'playing') phase = 'paused';
+}
+window.addEventListener('resize', resize);
+resize();
+
+document.addEventListener('mousemove', e => {
+  rawCx = e.clientX;
+  rawCy = e.clientY;
+  [cx, cy] = clampToWalls(rawCx, rawCy, 12);
+  if (phase === 'paused') phase = 'playing';
+});
+
+canvas.addEventListener('click', () => {
+  if (phase === 'start' || phase === 'gameover' || phase === 'win') startGame();
+});
+
+// ── Persistence ───────────────────────────────────────────────────────────────
+
+function loadBest() { try { return parseFloat(localStorage.getItem('cc-best') || '0'); } catch { return 0; } }
+function saveBest(t) { try { localStorage.setItem('cc-best', t.toFixed(1)); } catch {} }
+
+// ── Walls ─────────────────────────────────────────────────────────────────────
+
+function placeWalls() {
+  const list = [];
+  const sx = canvas.width / 2, sy = canvas.height / 2;
+  let tries = 0;
+  while (list.length < WALL_COUNT && tries++ < 1000) {
+    const w = 80  + Math.random() * 120;
+    const h = 18  + Math.random() * 40;
+    const x = EDGE_MARGIN + Math.random() * (canvas.width  - 2 * EDGE_MARGIN - w);
+    const y = EDGE_MARGIN + Math.random() * (canvas.height - 2 * EDGE_MARGIN - h);
+    if (Math.abs(x + w/2 - sx) < 110 && Math.abs(y + h/2 - sy) < 110) continue;
+    list.push({ x, y, w, h });
+  }
+  return list;
+}
+
+function clampToWalls(px, py, r = 0) {
+  for (const w of walls) {
+    const wx = w.x - r, wy = w.y - r, ww = w.w + r * 2, wh = w.h + r * 2;
+    if (px > wx && px < wx + ww && py > wy && py < wy + wh) {
+      const dLeft   = px - wx;
+      const dRight  = wx + ww - px;
+      const dTop    = py - wy;
+      const dBottom = wy + wh - py;
+      const m = Math.min(dLeft, dRight, dTop, dBottom);
+      if      (m === dLeft)   px = wx;
+      else if (m === dRight)  px = wx + ww;
+      else if (m === dTop)    py = wy;
+      else                    py = wy + wh;
+    }
+  }
+  return [px, py];
+}
+
+// ── Cheese ────────────────────────────────────────────────────────────────────
+
+function placeCheeses() {
+  const list = [];
+  const sx = canvas.width / 2, sy = canvas.height / 2;
+  let tries = 0;
+  while (list.length < CHEESE_COUNT && tries++ < 2000) {
+    const x = EDGE_MARGIN + Math.random() * (canvas.width  - 2 * EDGE_MARGIN);
+    const y = EDGE_MARGIN + Math.random() * (canvas.height - 2 * EDGE_MARGIN);
+    if (Math.hypot(x - sx, y - sy) < SPAWN_MARGIN) continue;
+    if (walls.some(w => x > w.x && x < w.x + w.w && y > w.y && y < w.y + w.h)) continue;
+    list.push({ x, y, collected: false });
+  }
+  return list;
+}
+
+// ── Game flow ─────────────────────────────────────────────────────────────────
+
+function spawnCat() {
+  const edges = [
+    { x: Math.random() * canvas.width, y: 0 },
+    { x: Math.random() * canvas.width, y: canvas.height },
+    { x: 0,             y: Math.random() * canvas.height },
+    { x: canvas.width,  y: Math.random() * canvas.height },
+  ];
+  const pos = edges.reduce((best, e) =>
+    Math.hypot(e.x - cx, e.y - cy) > Math.hypot(best.x - cx, best.y - cy) ? e : best
+  );
+  cats.push({ x: pos.x, y: pos.y, speed: INITIAL_SPEED });
+}
+
+function startGame() {
+  phase  = 'playing';
+  cats   = [{ x: canvas.width / 2, y: canvas.height / 2, speed: INITIAL_SPEED }];
+  walls  = placeWalls();
+  cheeses = placeCheeses();
+  startTime = Date.now();
+  elapsed = 0;
+  bestTime = loadBest();
+  [cx, cy] = clampToWalls(rawCx, rawCy, 12);
+}
+
+function endGame(won) {
+  phase = won ? 'win' : 'gameover';
+  const prev = loadBest();
+  if (elapsed > prev) { saveBest(elapsed); bestTime = elapsed; }
+  else bestTime = prev;
+}
+
+// ── Drawing: cat ──────────────────────────────────────────────────────────────
+
+function drawCat(x, y, speed) {
+  const bob   = Math.sin(Date.now() / 170) * (speed > 3 ? 2.5 : 1);
+  const angle = Math.atan2(cy - y, cx - x) - Math.PI / 2;
+
+  ctx.save();
+  ctx.translate(x, y + bob);
+  ctx.rotate(angle);
+
+  // Tail
+  ctx.beginPath();
+  ctx.moveTo(2, 18);
+  ctx.bezierCurveTo(22, 30, 26, 10, 14, 4);
+  ctx.strokeStyle = '#d06820';
+  ctx.lineWidth = 5;
+  ctx.lineCap = 'round';
+  ctx.stroke();
+
+  // Body
+  ctx.beginPath();
+  ctx.ellipse(0, 4, 15, 18, 0, 0, Math.PI * 2);
+  ctx.fillStyle = '#f08030';
+  ctx.fill();
+  ctx.strokeStyle = '#c05010';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Stripes
+  ctx.strokeStyle = 'rgba(150,70,20,0.35)';
+  ctx.lineWidth = 2.5;
+  for (const oy of [-6, 0, 6]) {
+    ctx.beginPath(); ctx.moveTo(-9, oy); ctx.lineTo(9, oy + 2); ctx.stroke();
+  }
+
+  // Ears
+  for (const side of [-1, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(side * 8, -14);
+    ctx.lineTo(side * 16, -26);
+    ctx.lineTo(side * 2, -20);
+    ctx.closePath();
+    ctx.fillStyle = '#f08030';
+    ctx.fill();
+    ctx.strokeStyle = '#c05010';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    // inner ear
+    ctx.beginPath();
+    ctx.moveTo(side * 8, -16);
+    ctx.lineTo(side * 13, -23);
+    ctx.lineTo(side * 4, -19);
+    ctx.closePath();
+    ctx.fillStyle = '#f0b0b0';
+    ctx.fill();
+  }
+
+  // Eyes (almond with slit)
+  for (const side of [-1, 1]) {
+    ctx.beginPath();
+    ctx.ellipse(side * 5, -5, 4.5, 3.5, side * 0.2, 0, Math.PI * 2);
+    ctx.fillStyle = '#88ddcc';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(side * 5, -5, 1.5, 3, 0, 0, Math.PI * 2);
+    ctx.fillStyle = '#111';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(side * 5 - 1, -6, 1, 0, Math.PI * 2);
+    ctx.fillStyle = '#fff';
+    ctx.fill();
+  }
+
+  // Nose
+  ctx.beginPath();
+  ctx.moveTo(0, -13); ctx.lineTo(-2.5, -10); ctx.lineTo(2.5, -10);
+  ctx.closePath();
+  ctx.fillStyle = '#e88';
+  ctx.fill();
+
+  // Whiskers
+  ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+  ctx.lineWidth = 0.8;
+  for (const [x1,y1,x2,y2] of [[-3,-10,-20,-12],[-3,-9,-18,-7],[3,-10,20,-12],[3,-9,18,-7]]) {
+    ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+// ── Drawing: player mouse ─────────────────────────────────────────────────────
+
+function drawPlayerMouse(x, y) {
+  const t = Date.now() / 220;
+  const bob = Math.sin(t) * 0.8;
+
+  ctx.save();
+  ctx.translate(x, y + bob);
+
+  // Tail
+  ctx.beginPath();
+  ctx.moveTo(0, 11);
+  ctx.quadraticCurveTo(9, 20, 6, 30);
+  ctx.strokeStyle = '#aaa';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Body
+  ctx.beginPath();
+  ctx.ellipse(0, 2, 10, 12, 0, 0, Math.PI * 2);
+  ctx.fillStyle = '#c4c4c4';
+  ctx.fill();
+  ctx.strokeStyle = '#888';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Ears
+  for (const side of [-1, 1]) {
+    ctx.beginPath();
+    ctx.arc(side * 7, -10, 6, 0, Math.PI * 2);
+    ctx.fillStyle = '#c4c4c4';
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(side * 7, -10, 3, 0, Math.PI * 2);
+    ctx.fillStyle = '#e8a0b0';
+    ctx.fill();
+  }
+
+  // Eyes
+  for (const side of [-1, 1]) {
+    ctx.beginPath();
+    ctx.arc(side * 3.5, -2, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#1a1a2e';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(side * 3.5 - 0.5, -2.5, 0.8, 0, Math.PI * 2);
+    ctx.fillStyle = '#fff';
+    ctx.fill();
+  }
+
+  // Nose
+  ctx.beginPath();
+  ctx.arc(0, -9, 2, 0, Math.PI * 2);
+  ctx.fillStyle = '#e87070';
+  ctx.fill();
+
+  ctx.restore();
+}
+
+// ── Drawing: cheese ───────────────────────────────────────────────────────────
+
+function drawCheese(x, y) {
+  const pulse = 0.75 + 0.25 * Math.sin(Date.now() / 380 + x * 0.05);
+  ctx.save();
+  ctx.shadowColor = '#f5c518';
+  ctx.shadowBlur = 10 * pulse;
+  ctx.beginPath();
+  ctx.moveTo(x, y - 15); ctx.lineTo(x - 13, y + 9); ctx.lineTo(x + 13, y + 9);
+  ctx.closePath();
+  ctx.fillStyle = '#f5c518'; ctx.fill();
+  ctx.strokeStyle = '#c89010'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#c89010';
+  ctx.beginPath(); ctx.arc(x - 2, y + 2, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 5, y - 3, 1.8, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+// ── Drawing: walls ────────────────────────────────────────────────────────────
+
+function drawWall(w) {
+  ctx.save();
+  ctx.fillStyle = '#1e2450';
+  ctx.strokeStyle = '#3a4488';
+  ctx.lineWidth = 2;
+  ctx.fillRect(w.x, w.y, w.w, w.h);
+  ctx.strokeRect(w.x, w.y, w.w, w.h);
+  // Grid lines for texture
+  ctx.strokeStyle = 'rgba(60,80,160,0.3)';
+  ctx.lineWidth = 1;
+  const gs = 22;
+  for (let gx = w.x + gs; gx < w.x + w.w; gx += gs) {
+    ctx.beginPath(); ctx.moveTo(gx, w.y); ctx.lineTo(gx, w.y + w.h); ctx.stroke();
+  }
+  for (let gy = w.y + gs; gy < w.y + w.h; gy += gs) {
+    ctx.beginPath(); ctx.moveTo(w.x, gy); ctx.lineTo(w.x + w.w, gy); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// ── Drawing: HUD ──────────────────────────────────────────────────────────────
+
+function drawHUD() {
+  const collected = cheeses.filter(c => c.collected).length;
+  ctx.save();
+  ctx.font = 'bold 18px monospace';
+  ctx.shadowColor = '#000'; ctx.shadowBlur = 5;
+  ctx.textAlign = 'left';  ctx.fillStyle = '#eee';
+  ctx.fillText(`Time: ${elapsed.toFixed(1)}s`, 16, 32);
+  ctx.textAlign = 'right';
+  ctx.fillText(`🧀 ${collected} / ${CHEESE_COUNT}`, canvas.width - 16, 32);
+  ctx.restore();
+}
+
+// ── Drawing: overlays ─────────────────────────────────────────────────────────
+
+function drawOverlay(title, color, lines, blink) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.8)';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const ox = canvas.width / 2, oy = canvas.height / 2;
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 44px monospace';
+  ctx.fillStyle = color; ctx.shadowColor = color; ctx.shadowBlur = 14;
+  ctx.fillText(title, ox, oy - 64);
+  ctx.shadowBlur = 0; ctx.font = '22px monospace';
+  lines.forEach((l, i) => { ctx.fillStyle = l.color || '#eee'; ctx.fillText(l.text, ox, oy - 12 + i * 36); });
+  const pulse = 0.55 + 0.45 * Math.sin(Date.now() / 500);
+  ctx.globalAlpha = pulse; ctx.font = 'bold 20px monospace'; ctx.fillStyle = '#eee';
+  ctx.fillText(blink, ox, oy + lines.length * 36 + 20);
+  ctx.restore();
+}
+
+function drawStart() {
+  ctx.fillStyle = '#1a1a2e';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  walls.forEach(drawWall);
+
+  const ox = canvas.width / 2, oy = canvas.height / 2;
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 50px monospace'; ctx.fillStyle = '#eee';
+  ctx.shadowColor = 'rgba(255,255,255,0.3)'; ctx.shadowBlur = 16;
+  ctx.fillText('🐭 CAT CHASE', ox, oy - 64);
+  ctx.shadowBlur = 0; ctx.font = '18px monospace'; ctx.fillStyle = '#aaa';
+  ctx.fillText('Collect all the cheese. More cats join after 5s!', ox, oy - 10);
+  ctx.fillText('Move your cursor — you are the mouse.', ox, oy + 20);
+  const best = loadBest();
+  if (best > 0) { ctx.fillStyle = '#f5c518'; ctx.fillText(`Best: ${best.toFixed(1)}s`, ox, oy + 60); }
+  const pulse = 0.55 + 0.45 * Math.sin(Date.now() / 500);
+  ctx.globalAlpha = pulse; ctx.font = 'bold 20px monospace'; ctx.fillStyle = '#eee';
+  ctx.fillText('[ CLICK TO START ]', ox, oy + 104);
+  ctx.globalAlpha = 1;
+}
+
+// ── Game loop ─────────────────────────────────────────────────────────────────
+
+function loop() {
+  requestAnimationFrame(loop);
+
+  if (phase === 'start') { drawStart(); return; }
+
+  // Background + walls always drawn
+  ctx.fillStyle = '#1a1a2e';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  walls.forEach(drawWall);
+
+  // Game objects
+  cheeses.forEach(ch => { if (!ch.collected) drawCheese(ch.x, ch.y); });
+  cats.forEach(c => drawCat(c.x, c.y, c.speed));
+  drawPlayerMouse(cx, cy);
+
+  if (phase === 'gameover') {
+    const collected = cheeses.filter(c => c.collected).length;
+    drawOverlay('😺 CAUGHT!', '#ff6b6b', [
+      { text: `Survived: ${elapsed.toFixed(1)} seconds` },
+      { text: `Cheese: ${collected} / ${CHEESE_COUNT}`, color: '#ccc' },
+      ...(bestTime > 0 ? [{ text: `Best: ${bestTime.toFixed(1)}s`, color: '#f5c518' }] : []),
+    ], '[ CLICK TO PLAY AGAIN ]');
+    return;
+  }
+
+  if (phase === 'win') {
+    drawOverlay('🏆 YOU WIN!', '#f5c518', [
+      { text: `Time: ${elapsed.toFixed(1)} seconds` },
+      ...(bestTime > 0 ? [{ text: `Best: ${bestTime.toFixed(1)}s`, color: '#f5c518' }] : []),
+    ], '[ CLICK TO PLAY AGAIN ]');
+    return;
+  }
+
+  if (phase === 'paused') {
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.font = 'bold 24px monospace'; ctx.fillStyle = '#eee'; ctx.textAlign = 'center';
+    ctx.fillText('PAUSED — move cursor to resume', canvas.width / 2, canvas.height / 2);
+    ctx.restore();
+    return;
+  }
+
+  // ── Update ──
+  elapsed = (Date.now() - startTime) / 1000;
+  const catSpeed = Math.min(INITIAL_SPEED + Math.floor(elapsed / 10) * SPEED_STEP, MAX_SPEED);
+
+  // Spawn extra cats at 5s and 10s
+  if (elapsed >= 5  && cats.length < 2) spawnCat();
+  if (elapsed >= 10 && cats.length < 3) spawnCat();
+
+  // Move all cats toward player, slide along walls
+  for (const cat of cats) {
+    cat.speed = catSpeed;
+    const dx = cx - cat.x, dy = cy - cat.y;
+    const d  = Math.hypot(dx, dy);
+    const sd = d < 1 ? 1 : d;
+    let nx = cat.x + (dx / sd) * cat.speed;
+    let ny = cat.y + (dy / sd) * cat.speed;
+    [cat.x, cat.y] = clampToWalls(nx, ny, 18);
+    if (Math.hypot(cat.x - cx, cat.y - cy) < CATCH_RADIUS) { endGame(false); return; }
+  }
+
+  // Cheese collection (clamped cursor)
+  let allDone = true;
+  for (const ch of cheeses) {
+    if (!ch.collected) {
+      if (Math.hypot(cx - ch.x, cy - ch.y) < COLLECT_RADIUS) ch.collected = true;
+      else allDone = false;
+    }
+  }
+
+  if (allDone) { endGame(true); return; }
+
+  drawHUD();
+}
+
+// Initialise walls so start screen shows them
+walls = placeWalls();
+loop();
+</script>
+</body>
+</html>
